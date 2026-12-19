@@ -29,8 +29,10 @@
 
 struct _FuBinderDaemon {
 	FuDaemon parent_instance;
-	gint binder_fd;
 	FuClientList *client_list;
+	gboolean has_calling_identity;
+	uid_t calling_uid;
+	pid_t calling_pid;
 };
 
 G_DEFINE_TYPE(FuBinderDaemon, fu_binder_daemon, FU_TYPE_DAEMON)
@@ -53,55 +55,6 @@ fu_binder_daemon_auth_helper_free(FuBinderDaemonAuthHelper *helper)
 }
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(FuBinderDaemonAuthHelper, fu_binder_daemon_auth_helper_free)
 
-typedef struct _FuBinderFdSource {
-	GSource source;
-	gpointer fd_tag;
-} FuBinderFdSource;
-
-static gboolean
-fu_binder_daemon_fd_source_check(GSource *source)
-{
-	FuBinderFdSource *binder_fd_source = (FuBinderFdSource *)source;
-	GIOCondition condition = g_source_query_unix_fd(source, binder_fd_source->fd_tag);
-	return (condition & (G_IO_IN | G_IO_ERR | G_IO_HUP)) != 0;
-}
-
-static gboolean
-fu_binder_daemon_fd_source_dispatch(GSource *source, GSourceFunc callback, gpointer user_data)
-{
-	FuBinderFdSource *binder_fd_source = (FuBinderFdSource *)source;
-	GIOCondition condition = g_source_query_unix_fd(source, binder_fd_source->fd_tag);
-	binder_status_t status;
-
-	/* the binder driver reported an error or hung up: stop polling it */
-	if (condition & (G_IO_ERR | G_IO_HUP)) {
-		g_warning("Binder fd reported %s, removing source",
-			  (condition & G_IO_HUP) ? "hangup" : "error");
-		return G_SOURCE_REMOVE;
-	}
-
-	status = ABinderProcess_handlePolledCommands();
-	if (status != STATUS_OK) {
-		g_warning("failed to handle Binder commands: %d", status);
-		return G_SOURCE_REMOVE;
-	}
-	return G_SOURCE_CONTINUE;
-}
-
-static GSource *
-fu_binder_daemon_fd_source_new(gint fd)
-{
-	static GSourceFuncs binder_fd_source_funcs = {
-	    NULL,
-	    fu_binder_daemon_fd_source_check,
-	    fu_binder_daemon_fd_source_dispatch,
-	};
-	GSource *source = g_source_new(&binder_fd_source_funcs, sizeof(FuBinderFdSource));
-	FuBinderFdSource *binder_fd_source = (FuBinderFdSource *)source;
-	binder_fd_source->fd_tag = g_source_add_unix_fd(source, fd, G_IO_IN | G_IO_ERR | G_IO_HUP);
-	return source;
-}
-
 static void
 fu_binder_daemon_progress_percentage_changed_cb(FuProgress *progress,
 						gdouble percentage,
@@ -110,11 +63,58 @@ fu_binder_daemon_progress_percentage_changed_cb(FuProgress *progress,
 	fu_daemon_set_percentage(FU_DAEMON(self), percentage);
 }
 
-static gchar *
-fu_binder_daemon_dup_sender(void)
+gboolean
+fu_binder_daemon_get_calling_identity(FuBinderDaemon *self, uid_t *uid, pid_t *pid)
 {
-	uid_t uid = AIBinder_getCallingUid();
-	pid_t pid = AIBinder_getCallingPid();
+	g_return_val_if_fail(FU_IS_BINDER_DAEMON(self), FALSE);
+	if (!self->has_calling_identity)
+		return FALSE;
+	if (uid != NULL)
+		*uid = self->calling_uid;
+	if (pid != NULL)
+		*pid = self->calling_pid;
+	return TRUE;
+}
+
+void
+fu_binder_daemon_set_calling_identity(FuBinderDaemon *self, uid_t uid, pid_t pid)
+{
+	g_return_if_fail(FU_IS_BINDER_DAEMON(self));
+	self->calling_uid = uid;
+	self->calling_pid = pid;
+	self->has_calling_identity = TRUE;
+}
+
+void
+fu_binder_daemon_clear_calling_identity(FuBinderDaemon *self)
+{
+	g_return_if_fail(FU_IS_BINDER_DAEMON(self));
+	self->has_calling_identity = FALSE;
+	self->calling_uid = 0;
+	self->calling_pid = 0;
+}
+
+static uid_t
+fu_binder_daemon_get_calling_uid(FuBinderDaemon *self)
+{
+	if (self->has_calling_identity)
+		return self->calling_uid;
+	return AIBinder_getCallingUid();
+}
+
+static pid_t
+fu_binder_daemon_get_calling_pid(FuBinderDaemon *self)
+{
+	if (self->has_calling_identity)
+		return self->calling_pid;
+	return AIBinder_getCallingPid();
+}
+
+static gchar *
+fu_binder_daemon_dup_sender(FuBinderDaemon *self)
+{
+	uid_t uid = fu_binder_daemon_get_calling_uid(self);
+	pid_t pid = fu_binder_daemon_get_calling_pid(self);
 	return g_strdup_printf("%u:%u", (guint)uid, (guint)pid);
 }
 
@@ -133,7 +133,7 @@ fu_binder_daemon_reset_idle(FuBinderDaemon *self)
 FuEngineRequest *
 fu_binder_daemon_create_request(FuBinderDaemon *self)
 {
-	g_autofree gchar *sender = fu_binder_daemon_dup_sender();
+	g_autofree gchar *sender = fu_binder_daemon_dup_sender(self);
 	g_autoptr(FuClient) client = NULL;
 	g_autoptr(FuEngineRequest) request = fu_engine_request_new(sender);
 
@@ -155,7 +155,7 @@ fu_binder_daemon_create_request(FuBinderDaemon *self)
 void
 fu_binder_daemon_set_feature_flags(FuBinderDaemon *self, FwupdFeatureFlags feature_flags)
 {
-	g_autofree gchar *sender = fu_binder_daemon_dup_sender();
+	g_autofree gchar *sender = fu_binder_daemon_dup_sender(self);
 	FuClient *client = fu_client_list_register(self->client_list, sender);
 	fu_binder_daemon_reset_idle(self);
 	fu_client_set_feature_flags(client, feature_flags);
@@ -207,7 +207,7 @@ fu_binder_daemon_authorize(FuBinderDaemon *self, const gchar *action_id, GError 
 
 	/* harmful actions, or ones that are not trusted by Jcat signatures */
 	if (fu_binder_daemon_action_id_requires_root(action_id)) {
-		uid_t calling_uid = AIBinder_getCallingUid();
+		uid_t calling_uid = fu_binder_daemon_get_calling_uid(self);
 		if (calling_uid != 0) {
 			g_set_error(error,
 				    FWUPD_ERROR,
@@ -701,12 +701,22 @@ fu_binder_daemon_setup(FuDaemon *daemon, const gchar *address, FuProgress *progr
 {
 	FuBinderDaemon *self = FU_BINDER_DAEMON(daemon);
 	FuEngine *engine = fu_daemon_get_engine(daemon);
-	binder_status_t status;
-	g_autoptr(GSource) source = NULL;
 
 	fu_progress_set_id(progress, G_STRLOC);
 	fu_progress_set_profile(progress, g_getenv("FWUPD_VERBOSE") != NULL);
 	fu_progress_add_step(progress, FWUPD_STATUS_LOADING, 100, "load-engine");
+
+	/* Start a Binder thread pool (extra threads spawn lazily only when
+	 * existing ones block) and register the AIDL service before coldplugging
+	 * hardware so lazy activation and VTS HalIsServed (1s budget) receive the
+	 * service handle and interface metadata right away while FuEngine loads on
+	 * the GLib main thread. All IFwupd engine RPCs wait until
+	 * fu_binder_bridge_set_ready() below and then marshal onto the main loop. */
+	ABinderProcess_setThreadPoolMaxThreadCount(8);
+	ABinderProcess_startThreadPool();
+
+	if (!fu_binder_daemon_setup_aidl_service(self, error))
+		return FALSE;
 
 	if (!fu_engine_load(engine,
 			    FU_ENGINE_LOAD_FLAG_COLDPLUG | FU_ENGINE_LOAD_FLAG_HWINFO |
@@ -717,6 +727,7 @@ fu_binder_daemon_setup(FuDaemon *daemon, const gchar *address, FuProgress *progr
 				FU_ENGINE_LOAD_FLAG_DEVICE_HOTPLUG | FU_ENGINE_LOAD_FLAG_HISTORY,
 			    fu_progress_get_child(progress),
 			    error)) {
+		fu_binder_bridge_shutdown(self);
 		return FALSE;
 	}
 	fu_progress_step_done(progress);
@@ -743,22 +754,16 @@ fu_binder_daemon_setup(FuDaemon *daemon, const gchar *address, FuProgress *progr
 			 G_CALLBACK(fu_binder_daemon_engine_status_changed_cb),
 			 self);
 
-	if (!fu_binder_daemon_setup_aidl_service(self, error))
-		return FALSE;
-
-	status = ABinderProcess_setupPolling(&self->binder_fd);
-	if (status != STATUS_OK) {
-		g_set_error(error,
-			    FWUPD_ERROR,
-			    FWUPD_ERROR_INTERNAL,
-			    "failed to set up binder polling: %d",
-			    status);
-		return FALSE;
-	}
-	source = fu_binder_daemon_fd_source_new(self->binder_fd);
-	g_source_attach(source, NULL);
+	fu_binder_bridge_set_ready(self);
 
 	/* success */
+	return TRUE;
+}
+
+static gboolean
+fu_binder_daemon_stop(FuDaemon *daemon, GError **error)
+{
+	fu_binder_bridge_shutdown(FU_BINDER_DAEMON(daemon));
 	return TRUE;
 }
 
@@ -785,6 +790,7 @@ fu_binder_daemon_class_init(FuBinderDaemonClass *klass)
 	object_class->dispose = fu_binder_daemon_dispose;
 	object_class->finalize = fu_binder_daemon_finalize;
 	daemon_class->setup = fu_binder_daemon_setup;
+	daemon_class->stop = fu_binder_daemon_stop;
 }
 
 /* nocheck:name */

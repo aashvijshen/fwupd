@@ -12,6 +12,7 @@
 #include <aidl/org/freedesktop/fwupd/BnFwupdEventListener.h>
 
 #include <android/binder_auto_utils.h>
+#include <android/binder_ibinder.h>
 #include <android/binder_manager.h>
 
 #include <algorithm>
@@ -117,7 +118,53 @@ fu_binder_daemon_get_hwids_as_AIDL(FuBinderDaemon *self)
 
 class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 {
+	struct MainThreadTask {
+		std::mutex mutex;
+		std::condition_variable cv;
+		bool done = false;
+		bool aborted = false;
+		std::function<void()> fn;
+		GSource *source = nullptr; /* guarded by m_state_mutex */
+	};
+
+	struct SourceCtx {
+		std::shared_ptr<FwupdBinderBridge> bridge;
+		std::shared_ptr<MainThreadTask> task;
+		uid_t uid;
+		pid_t pid;
+	};
+
+	struct CallingIdentityGuard {
+		FuBinderDaemon *daemon;
+		gboolean had_prev = FALSE;
+		uid_t prev_uid = 0;
+		pid_t prev_pid = 0;
+		CallingIdentityGuard(FuBinderDaemon *d, uid_t uid, pid_t pid) : daemon(d)
+		{
+			had_prev =
+			    fu_binder_daemon_get_calling_identity(daemon, &prev_uid, &prev_pid);
+			fu_binder_daemon_set_calling_identity(daemon, uid, pid);
+		}
+		~CallingIdentityGuard()
+		{
+			if (had_prev)
+				fu_binder_daemon_set_calling_identity(daemon, prev_uid, prev_pid);
+			else
+				fu_binder_daemon_clear_calling_identity(daemon);
+		}
+	};
+
 	FuBinderDaemon *m_daemon;
+	GMainContext *m_main_ctx = nullptr;
+
+	/* engine readiness & main-thread RPC dispatch state.
+	 * Lock order (strictly acyclic): m_rpc_mutex -> m_state_mutex -> task->mutex */
+	std::mutex m_rpc_mutex;
+	std::mutex m_state_mutex;
+	std::condition_variable m_state_cv;
+	bool m_ready = false;
+	bool m_shutdown = false;
+	std::shared_ptr<MainThreadTask> m_active_task;
 
 	/* registered client listeners, and the lock protecting them */
 	std::vector<std::shared_ptr<aidl_fwupd::IFwupdEventListener>> m_listeners;
@@ -131,6 +178,164 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 	std::thread m_event_thread;
 	bool m_event_thread_started = false;
 	bool m_event_stop = false;
+
+	static gboolean
+	main_thread_task_cb(gpointer user_data)
+	{
+		auto *sctx = static_cast<SourceCtx *>(user_data);
+		auto bridge = sctx->bridge;
+		auto task = sctx->task;
+		bool aborted = false;
+		GSource *stale_source = nullptr;
+
+		{
+			std::lock_guard<std::mutex> lock(bridge->m_state_mutex);
+			aborted = bridge->m_shutdown;
+			if (bridge->m_active_task == task)
+				bridge->m_active_task.reset();
+			stale_source = task->source;
+			task->source = nullptr;
+		}
+		if (stale_source != nullptr)
+			g_source_unref(stale_source);
+
+		if (!aborted) {
+			CallingIdentityGuard id_guard(bridge->m_daemon, sctx->uid, sctx->pid);
+			task->fn();
+		}
+
+		{
+			std::lock_guard<std::mutex> tlock(task->mutex);
+			if (!task->done) {
+				task->aborted = aborted;
+				task->done = true;
+			}
+		}
+		task->cv.notify_all();
+		return G_SOURCE_REMOVE;
+	}
+
+	static void
+	main_thread_task_destroy(gpointer user_data)
+	{
+		auto *sctx = static_cast<SourceCtx *>(user_data);
+		{
+			std::lock_guard<std::mutex> tlock(sctx->task->mutex);
+			if (!sctx->task->done) {
+				sctx->task->aborted = true;
+				sctx->task->done = true;
+			}
+		}
+		sctx->task->cv.notify_all();
+		delete sctx;
+	}
+
+	bool
+	run_on_main_thread(std::function<void()> fn)
+	{
+		/* Capture Binder caller identity on the Binder thread before hopping
+		 * to the GLib main loop (AIBinder_getCallingUid/Pid use thread-local
+		 * IPCThreadState). */
+		const uid_t caller_uid = AIBinder_getCallingUid();
+		const pid_t caller_pid = AIBinder_getCallingPid();
+
+		if (g_main_context_is_owner(m_main_ctx)) {
+			{
+				std::lock_guard<std::mutex> lock(m_state_mutex);
+				if (!m_ready || m_shutdown)
+					return false;
+			}
+			CallingIdentityGuard id_guard(m_daemon, caller_uid, caller_pid);
+			fn();
+			return true;
+		}
+
+		{
+			std::unique_lock<std::mutex> lock(m_state_mutex);
+			m_state_cv.wait(lock, [this] { return m_ready || m_shutdown; });
+			if (m_shutdown)
+				return false;
+		}
+
+		std::lock_guard<std::mutex> rpc_lock(m_rpc_mutex);
+		auto self = this->ref<FwupdBinderBridge>();
+		if (!self)
+			return false;
+
+		auto task = std::make_shared<MainThreadTask>();
+		task->fn = std::move(fn);
+		auto *sctx = new SourceCtx{self, task, caller_uid, caller_pid};
+		GSource *source = g_idle_source_new();
+		g_source_set_priority(source, G_PRIORITY_DEFAULT);
+		g_source_set_callback(source, main_thread_task_cb, sctx, main_thread_task_destroy);
+
+		bool attached = false;
+		{
+			std::lock_guard<std::mutex> lock(m_state_mutex);
+			if (!m_shutdown) {
+				m_active_task = task;
+				task->source = g_source_ref(source);
+				g_source_attach(source, m_main_ctx);
+				attached = true;
+			}
+		}
+		g_source_unref(source);
+		if (!attached)
+			return false;
+
+		std::unique_lock<std::mutex> tlock(task->mutex);
+		task->cv.wait(tlock, [&task] { return task->done; });
+		return !task->aborted;
+	}
+
+	template <typename Func>
+	::ndk::ScopedAStatus
+	dispatch_aidl_rpc(Func &&fn)
+	{
+		::ndk::ScopedAStatus status = ::ndk::ScopedAStatus::ok();
+		if (!run_on_main_thread([&]() { status = fn(); })) {
+			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+			    FWUPD_ERROR_INTERNAL,
+			    "daemon shutting down");
+		}
+		return status;
+	}
+
+	void
+	schedule_idle_reset_if_ready()
+	{
+		std::weak_ptr<FwupdBinderBridge> weak_self;
+		{
+			std::lock_guard<std::mutex> lock(m_state_mutex);
+			if (!m_ready || m_shutdown)
+				return;
+			weak_self = this->ref<FwupdBinderBridge>();
+		}
+		auto *wp = new std::weak_ptr<FwupdBinderBridge>(std::move(weak_self));
+		GSource *source = g_idle_source_new();
+		g_source_set_callback(
+		    source,
+		    [](gpointer user_data) -> gboolean {
+			    auto *wp_ptr =
+				static_cast<std::weak_ptr<FwupdBinderBridge> *>(user_data);
+			    if (auto bridge = wp_ptr->lock()) {
+				    bool shutting_down = false;
+				    {
+					    std::lock_guard<std::mutex> lock(bridge->m_state_mutex);
+					    shutting_down = bridge->m_shutdown;
+				    }
+				    if (!shutting_down)
+					    fu_binder_daemon_reset_idle(bridge->m_daemon);
+			    }
+			    return G_SOURCE_REMOVE;
+		    },
+		    wp,
+		    [](gpointer user_data) {
+			    delete static_cast<std::weak_ptr<FwupdBinderBridge> *>(user_data);
+		    });
+		g_source_attach(source, m_main_ctx);
+		g_source_unref(source);
+	}
 
 	void
 	event_worker_loop()
@@ -209,42 +414,109 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 	}
 
       public:
-	explicit FwupdBinderBridge(FuBinderDaemon *daemon) : m_daemon(daemon) {}
-	~FwupdBinderBridge() override { shutdown(); }
+	explicit FwupdBinderBridge(FuBinderDaemon *daemon) : m_daemon(daemon)
+	{
+		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(daemon));
+		GMainContext *ctx = engine != NULL
+					? fu_context_get_main_context(fu_engine_get_context(engine))
+					: NULL;
+		m_main_ctx = g_main_context_ref(ctx != NULL ? ctx : g_main_context_default());
+	}
+	~FwupdBinderBridge() override
+	{
+		shutdown();
+		g_clear_pointer(&m_main_ctx, g_main_context_unref);
+	}
 
-	/* stop and join the worker thread; safe to call more than once */
+	/* mark the engine ready to serve marshaled RPCs; called on main thread */
+	void
+	set_ready()
+	{
+		{
+			std::lock_guard<std::mutex> lock(m_state_mutex);
+			if (m_shutdown)
+				return;
+			m_ready = true;
+		}
+		m_state_cv.notify_all();
+	}
+
+	/* abort pending RPCs and stop/join the worker thread; safe to call more than once */
 	void
 	shutdown()
 	{
+		std::shared_ptr<MainThreadTask> pending_task;
+		GSource *pending_source = nullptr;
+
+		{
+			std::lock_guard<std::mutex> lock(m_state_mutex);
+			m_shutdown = true;
+			pending_task = m_active_task;
+			m_active_task.reset();
+			if (pending_task != nullptr) {
+				pending_source = pending_task->source;
+				pending_task->source = nullptr;
+			}
+		}
+		m_state_cv.notify_all();
+		if (pending_source != nullptr) {
+			g_source_destroy(pending_source);
+			g_source_unref(pending_source);
+		}
+		if (pending_task != nullptr) {
+			{
+				std::lock_guard<std::mutex> tlock(pending_task->mutex);
+				if (!pending_task->done) {
+					pending_task->aborted = true;
+					pending_task->done = true;
+				}
+			}
+			pending_task->cv.notify_all();
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(m_listeners_mutex);
+			m_listeners.clear();
+		}
+
+		std::thread thread_to_join;
 		{
 			std::lock_guard<std::mutex> lock(m_event_mutex);
-			if (!m_event_thread_started)
-				return;
 			m_event_stop = true;
+			if (m_event_thread_started) {
+				thread_to_join = std::move(m_event_thread);
+				m_event_thread_started = false;
+			}
 		}
 		m_event_cv.notify_all();
-		if (m_event_thread.joinable())
-			m_event_thread.join();
-		m_event_thread_started = false;
+		if (thread_to_join.joinable())
+			thread_to_join.join();
 	}
 
 	binder_status_t
 	dump(int fd, const char ** /*args*/, uint32_t /*numArgs*/) override
 	{
-		fu_binder_daemon_reset_idle(m_daemon);
-		g_autofree gchar *json = fwupd_codec_to_json_string(FWUPD_CODEC(m_daemon),
-								    FWUPD_CODEC_FLAG_TRUSTED,
-								    NULL);
-		if (json != NULL) {
-			g_autoptr(GOutputStream) stream = g_unix_output_stream_new(fd, FALSE);
-			g_autoptr(GError) error = NULL;
-			if (!g_output_stream_write_all(stream,
-						       json,
-						       strlen(json),
-						       NULL,
-						       NULL,
-						       &error))
-				g_warning("failed to write dumpsys output: %s", error->message);
+		if (!run_on_main_thread([this, fd]() {
+			    fu_binder_daemon_reset_idle(m_daemon);
+			    g_autofree gchar *json =
+				fwupd_codec_to_json_string(FWUPD_CODEC(m_daemon),
+							   FWUPD_CODEC_FLAG_TRUSTED,
+							   NULL);
+			    if (json != NULL) {
+				    g_autoptr(GOutputStream) stream =
+					g_unix_output_stream_new(fd, FALSE);
+				    g_autoptr(GError) error = NULL;
+				    if (!g_output_stream_write_all(stream,
+								   json,
+								   strlen(json),
+								   NULL,
+								   NULL,
+								   &error))
+					    g_warning("failed to write dumpsys output: %s",
+						      error->message);
+			    }
+		    })) {
+			return STATUS_INVALID_OPERATION;
 		}
 		return STATUS_OK;
 	}
@@ -302,57 +574,62 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 	::ndk::ScopedAStatus
 	getDevices(std::vector<aidl_fwupd::FwupdDevice> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) devices = NULL;
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) devices = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-devices",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		devices = fu_engine_get_devices(engine, &error);
-		if (devices == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		for (size_t i = 0; i < devices->len; i++) {
-			FwupdDevice *device = FWUPD_DEVICE(g_ptr_array_index(devices, i));
-			_aidl_return->push_back(fu_binder_device_to_aidl(device));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-devices",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			devices = fu_engine_get_devices(engine, &error);
+			if (devices == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			for (size_t i = 0; i < devices->len; i++) {
+				FwupdDevice *device = FWUPD_DEVICE(g_ptr_array_index(devices, i));
+				_aidl_return->push_back(fu_binder_device_to_aidl(device));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	install(const aidl_fwupd::FwupdInstallRequest &in_request) override
 	{
-		g_info("received install request for device %s", in_request.id.c_str());
+		return dispatch_aidl_rpc([this, &in_request]() {
+			g_info("received install request for device %s", in_request.id.c_str());
 
-		/* this many be -1 if we're relying on AllowFilenameHintForLocal */
-		int engine_fd = in_request.firmwareFd.get();
+			/* this may be -1 if we're relying on AllowFilenameHintForLocal */
+			int engine_fd = in_request.firmwareFd.get();
 
-		g_autoptr(GError) error = NULL;
-		const gchar *filename_hint = NULL;
+			g_autoptr(GError) error = NULL;
+			const gchar *filename_hint = NULL;
 
-		if (in_request.filenameHint.has_value())
-			filename_hint = in_request.filenameHint.value().c_str();
-		if (!fu_binder_daemon_perform_install_bridge(m_daemon,
-							     in_request.id.c_str(),
-							     engine_fd,
-							     in_request.flags,
-							     filename_hint,
-							     &error)) {
-			std::string err_msg = error ? error->message : "Unknown engine error";
-			int err_code = error ? error->code : -1;
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    err_code,
-			    err_msg.c_str());
-		}
+			if (in_request.filenameHint.has_value())
+				filename_hint = in_request.filenameHint.value().c_str();
+			if (!fu_binder_daemon_perform_install_bridge(m_daemon,
+								     in_request.id.c_str(),
+								     engine_fd,
+								     in_request.flags,
+								     filename_hint,
+								     &error)) {
+				std::string err_msg = error ? error->message
+							    : "Unknown engine error";
+				int err_code = error ? error->code : -1;
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    err_code,
+				    err_msg.c_str());
+			}
 
-		return ::ndk::ScopedAStatus::ok();
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
@@ -361,35 +638,46 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 		    const std::optional<std::string> &in_filenameHint,
 		    const std::optional<std::string> &in_version) override
 	{
-		g_autoptr(GError) error = NULL;
+		return dispatch_aidl_rpc([this, &in_id, &in_fd, &in_filenameHint, &in_version]() {
+			g_autoptr(GError) error = NULL;
 
-		g_info("received install blob request for device %s", in_id.c_str());
-		if (!fu_binder_daemon_write_blob_bridge(
-			m_daemon,
-			in_id.c_str(),
-			in_fd.get(),
-			in_filenameHint.has_value() ? in_filenameHint.value().c_str() : NULL,
-			in_version.has_value() ? in_version.value().c_str() : NULL,
-			&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+			g_info("received install blob request for device %s", in_id.c_str());
+			if (!fu_binder_daemon_write_blob_bridge(
+				m_daemon,
+				in_id.c_str(),
+				in_fd.get(),
+				in_filenameHint.has_value() ? in_filenameHint.value().c_str()
+							    : NULL,
+				in_version.has_value() ? in_version.value().c_str() : NULL,
+				&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	addEventListener(
 	    const std::shared_ptr<aidl_fwupd::IFwupdEventListener> &in_listener) override
 	{
-		/* reset rather than inhibit idle: Android caches client processes after UI close,
-		 * so linkToDeath would keep the daemon alive indefinitely */
-		fu_binder_daemon_reset_idle(m_daemon);
+		/* Register without waiting for FuEngine coldplug so early clients can
+		 * attach immediately; reset idle safely on the main loop once ready. */
+		{
+			std::lock_guard<std::mutex> lock(m_state_mutex);
+			if (m_shutdown) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    FWUPD_ERROR_INTERNAL,
+				    "daemon shutting down");
+			}
+		}
 		if (in_listener) {
 			std::lock_guard<std::mutex> lock(m_listeners_mutex);
 			m_listeners.push_back(in_listener);
 			g_info("successfully registered a new client listener");
 		}
+		schedule_idle_reset_if_ready();
 		return ::ndk::ScopedAStatus::ok();
 	}
 
@@ -397,286 +685,327 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 	getUpdates(const std::string &in_deviceId,
 		   std::vector<aidl_fwupd::FwupdRelease> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(FuEngineRequest) request = fu_binder_daemon_create_request(m_daemon);
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) releases = NULL;
+		return dispatch_aidl_rpc([this, &in_deviceId, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(FuEngineRequest) request =
+			    fu_binder_daemon_create_request(m_daemon);
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) releases = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-upgrades",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		releases = fu_engine_get_upgrades(engine, request, in_deviceId.c_str(), &error);
-		if (releases == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		for (guint i = 0; i < releases->len; i++) {
-			FwupdRelease *release = FWUPD_RELEASE(g_ptr_array_index(releases, i));
-			_aidl_return->push_back(fu_binder_release_to_aidl(release));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-upgrades",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			releases =
+			    fu_engine_get_upgrades(engine, request, in_deviceId.c_str(), &error);
+			if (releases == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			for (guint i = 0; i < releases->len; i++) {
+				FwupdRelease *release =
+				    FWUPD_RELEASE(g_ptr_array_index(releases, i));
+				_aidl_return->push_back(fu_binder_release_to_aidl(release));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getReleases(const std::string &in_deviceId,
 		    std::vector<aidl_fwupd::FwupdRelease> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(FuEngineRequest) request = fu_binder_daemon_create_request(m_daemon);
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) releases = NULL;
+		return dispatch_aidl_rpc([this, &in_deviceId, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(FuEngineRequest) request =
+			    fu_binder_daemon_create_request(m_daemon);
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) releases = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-releases",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		releases = fu_engine_get_releases(engine, request, in_deviceId.c_str(), &error);
-		if (releases == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		for (guint i = 0; i < releases->len; i++) {
-			FwupdRelease *release = FWUPD_RELEASE(g_ptr_array_index(releases, i));
-			_aidl_return->push_back(fu_binder_release_to_aidl(release));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-releases",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			releases =
+			    fu_engine_get_releases(engine, request, in_deviceId.c_str(), &error);
+			if (releases == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			for (guint i = 0; i < releases->len; i++) {
+				FwupdRelease *release =
+				    FWUPD_RELEASE(g_ptr_array_index(releases, i));
+				_aidl_return->push_back(fu_binder_release_to_aidl(release));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getRemotes(std::vector<aidl_fwupd::FwupdRemote> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) remotes = NULL;
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) remotes = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-remotes",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		remotes = fu_engine_get_remotes(engine, &error);
-		if (remotes == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		for (size_t i = 0; i < remotes->len; i++) {
-			FwupdRemote *remote = FWUPD_REMOTE(g_ptr_array_index(remotes, i));
-			_aidl_return->push_back(fu_binder_remote_to_aidl(remote));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-remotes",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			remotes = fu_engine_get_remotes(engine, &error);
+			if (remotes == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			for (size_t i = 0; i < remotes->len; i++) {
+				FwupdRemote *remote = FWUPD_REMOTE(g_ptr_array_index(remotes, i));
+				_aidl_return->push_back(fu_binder_remote_to_aidl(remote));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getHwids(std::vector<aidl_fwupd::FwupdHwid> *_aidl_return) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-hwids",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		*_aidl_return = fu_binder_daemon_get_hwids_as_AIDL(m_daemon);
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-hwids",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			*_aidl_return = fu_binder_daemon_get_hwids_as_AIDL(m_daemon);
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getPlugins(std::vector<aidl_fwupd::FwupdPlugin> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(GError) error = NULL;
-		GPtrArray *plugins;
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(GError) error = NULL;
+			GPtrArray *plugins;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-plugins",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		plugins = fu_engine_get_plugins(engine);
-		for (size_t i = 0; i < plugins->len; i++) {
-			FwupdPlugin *plugin = FWUPD_PLUGIN(g_ptr_array_index(plugins, i));
-			_aidl_return->push_back(fu_binder_plugin_to_aidl(plugin));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-plugins",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			plugins = fu_engine_get_plugins(engine);
+			for (size_t i = 0; i < plugins->len; i++) {
+				FwupdPlugin *plugin = FWUPD_PLUGIN(g_ptr_array_index(plugins, i));
+				_aidl_return->push_back(fu_binder_plugin_to_aidl(plugin));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getProtocols(std::vector<std::string> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) protocols = NULL;
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) protocols = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-protocols",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		protocols = fu_engine_get_protocols(engine);
-		for (size_t i = 0; i < protocols->len; i++) {
-			const gchar *protocol = (const gchar *)g_ptr_array_index(protocols, i);
-			_aidl_return->push_back(protocol);
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-protocols",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			protocols = fu_engine_get_protocols(engine);
+			for (size_t i = 0; i < protocols->len; i++) {
+				const gchar *protocol =
+				    (const gchar *)g_ptr_array_index(protocols, i);
+				_aidl_return->push_back(protocol);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	setFeatureFlags(int64_t in_flags) override
 	{
-		fu_binder_daemon_set_feature_flags(m_daemon, (FwupdFeatureFlags)in_flags);
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, in_flags]() {
+			fu_binder_daemon_set_feature_flags(m_daemon, (FwupdFeatureFlags)in_flags);
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getHistory(std::vector<aidl_fwupd::FwupdDevice> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) devices = NULL;
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) devices = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-history",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		devices = fu_engine_get_history(engine, &error);
-		if (devices == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		for (size_t i = 0; i < devices->len; i++) {
-			FwupdDevice *device = FWUPD_DEVICE(g_ptr_array_index(devices, i));
-			_aidl_return->push_back(fu_binder_device_to_aidl(device));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-history",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			devices = fu_engine_get_history(engine, &error);
+			if (devices == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			for (size_t i = 0; i < devices->len; i++) {
+				FwupdDevice *device = FWUPD_DEVICE(g_ptr_array_index(devices, i));
+				_aidl_return->push_back(fu_binder_device_to_aidl(device));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getProperties(aidl_fwupd::FwupdProperties *_aidl_return) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-properties",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		*_aidl_return = FwupdProperties_to_AIDL(m_daemon);
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-properties",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			*_aidl_return = FwupdProperties_to_AIDL(m_daemon);
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	updateMetadata(const aidl_fwupd::FwupdMetadata &in_metadata) override
 	{
-		g_autoptr(GError) error = NULL;
-		g_autoptr(FwupdUnixInputStream) stream = NULL;
-		g_autoptr(FwupdUnixInputStream) stream_sig = NULL;
+		return dispatch_aidl_rpc([this, &in_metadata]() {
+			g_autoptr(GError) error = NULL;
+			g_autoptr(FwupdUnixInputStream) stream = NULL;
+			g_autoptr(FwupdUnixInputStream) stream_sig = NULL;
 
-		/* the ScopedFileDescriptor owns the fds */
-		stream = fwupd_unix_input_stream_new(in_metadata.dataFd.get(), FALSE, &error);
-		if (stream == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		stream_sig =
-		    fwupd_unix_input_stream_new(in_metadata.signatureFd.get(), FALSE, &error);
-		if (stream_sig == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		if (!fu_binder_daemon_update_metadata_bridge(m_daemon,
-							     in_metadata.remoteId.c_str(),
-							     FWUPD_INPUT_STREAM(stream),
-							     FWUPD_INPUT_STREAM(stream_sig),
-							     &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+			/* the ScopedFileDescriptor owns the fds */
+			stream =
+			    fwupd_unix_input_stream_new(in_metadata.dataFd.get(), FALSE, &error);
+			if (stream == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			stream_sig = fwupd_unix_input_stream_new(in_metadata.signatureFd.get(),
+								 FALSE,
+								 &error);
+			if (stream_sig == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			if (!fu_binder_daemon_update_metadata_bridge(m_daemon,
+								     in_metadata.remoteId.c_str(),
+								     FWUPD_INPUT_STREAM(stream),
+								     FWUPD_INPUT_STREAM(stream_sig),
+								     &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	activate(const std::string &in_id) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_activate_bridge(m_daemon, in_id.c_str(), &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_id]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_activate_bridge(m_daemon, in_id.c_str(), &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	quit() override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_quit_bridge(m_daemon, &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_quit_bridge(m_daemon, &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	unlock(const std::string &in_id) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_unlock_bridge(m_daemon, in_id.c_str(), &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_id]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_unlock_bridge(m_daemon, in_id.c_str(), &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	verify(const std::string &in_id) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_verify_bridge(m_daemon, in_id.c_str(), &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_id]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_verify_bridge(m_daemon, in_id.c_str(), &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	verifyUpdate(const std::string &in_id) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_verify_update_bridge(m_daemon, in_id.c_str(), &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_id]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_verify_update_bridge(m_daemon,
+								   in_id.c_str(),
+								   &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
@@ -684,29 +1013,35 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 		     const std::string &in_key,
 		     const std::string &in_value) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_modify_remote_bridge(m_daemon,
-							   in_remoteId.c_str(),
-							   in_key.c_str(),
-							   in_value.c_str(),
-							   &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_remoteId, &in_key, &in_value]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_modify_remote_bridge(m_daemon,
+								   in_remoteId.c_str(),
+								   in_key.c_str(),
+								   in_value.c_str(),
+								   &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	cleanRemote(const std::string &in_remoteId) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_clean_remote_bridge(m_daemon, in_remoteId.c_str(), &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_remoteId]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_clean_remote_bridge(m_daemon,
+								  in_remoteId.c_str(),
+								  &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
@@ -714,17 +1049,19 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 		     const std::string &in_key,
 		     const std::string &in_value) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_modify_device_bridge(m_daemon,
-							   in_deviceId.c_str(),
-							   in_key.c_str(),
-							   in_value.c_str(),
-							   &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_deviceId, &in_key, &in_value]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_modify_device_bridge(m_daemon,
+								   in_deviceId.c_str(),
+								   in_key.c_str(),
+								   in_value.c_str(),
+								   &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
@@ -732,236 +1069,271 @@ class FwupdBinderBridge : public aidl_fwupd::BnFwupd
 		     const std::string &in_key,
 		     const std::string &in_value) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_modify_config_bridge(m_daemon,
-							   in_section.c_str(),
-							   in_key.c_str(),
-							   in_value.c_str(),
-							   &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_section, &in_key, &in_value]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_modify_config_bridge(m_daemon,
+								   in_section.c_str(),
+								   in_key.c_str(),
+								   in_value.c_str(),
+								   &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	resetConfig(const std::string &in_section) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_reset_config_bridge(m_daemon, in_section.c_str(), &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_section]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_reset_config_bridge(m_daemon,
+								  in_section.c_str(),
+								  &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	clearResults(const std::string &in_deviceId) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_clear_results_bridge(m_daemon, in_deviceId.c_str(), &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+		return dispatch_aidl_rpc([this, &in_deviceId]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_clear_results_bridge(m_daemon,
+								   in_deviceId.c_str(),
+								   &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getDetails(const ::ndk::ScopedFileDescriptor &in_fd,
 		   std::vector<aidl_fwupd::FwupdDevice> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(FuEngineRequest) request = fu_binder_daemon_create_request(m_daemon);
-		g_autoptr(FwupdUnixInputStream) stream = NULL;
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) details = NULL;
+		return dispatch_aidl_rpc([this, &in_fd, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(FuEngineRequest) request =
+			    fu_binder_daemon_create_request(m_daemon);
+			g_autoptr(FwupdUnixInputStream) stream = NULL;
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) details = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-details",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-details",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
 
-		int fd = in_fd.get();
-		if (fd < 0) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    FWUPD_ERROR_INVALID_FILE,
-			    "invalid file descriptor received");
-		}
+			int fd = in_fd.get();
+			if (fd < 0) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    FWUPD_ERROR_INVALID_FILE,
+				    "invalid file descriptor received");
+			}
 
-		/* the ScopedFileDescriptor owns the fd */
-		stream = fwupd_unix_input_stream_new(fd, FALSE, &error);
-		if (stream == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		details =
-		    fu_engine_get_details(engine, request, FWUPD_INPUT_STREAM(stream), &error);
-		if (details == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		for (guint i = 0; i < details->len; i++) {
-			FwupdDevice *device = FWUPD_DEVICE(g_ptr_array_index(details, i));
-			_aidl_return->push_back(fu_binder_device_to_aidl(device));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			/* the ScopedFileDescriptor owns the fd */
+			stream = fwupd_unix_input_stream_new(fd, FALSE, &error);
+			if (stream == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			details = fu_engine_get_details(engine,
+							request,
+							FWUPD_INPUT_STREAM(stream),
+							&error);
+			if (details == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			for (guint i = 0; i < details->len; i++) {
+				FwupdDevice *device = FWUPD_DEVICE(g_ptr_array_index(details, i));
+				_aidl_return->push_back(fu_binder_device_to_aidl(device));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getReportMetadata(std::vector<aidl_fwupd::FwupdKeyValue> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GHashTable) metadata = NULL; /* str:str */
-		GHashTableIter iter;
-		gpointer key, value;
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GHashTable) metadata = NULL; /* str:str */
+			GHashTableIter iter;
+			gpointer key, value;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-report-metadata",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		metadata = fu_engine_get_report_metadata(engine, &error);
-		if (metadata == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		g_hash_table_iter_init(&iter, metadata);
-		while (g_hash_table_iter_next(&iter, &key, &value)) {
-			aidl_fwupd::FwupdKeyValue kv;
-			kv.key = std::string((const gchar *)key);
-			kv.value = std::string((const gchar *)value);
-			_aidl_return->push_back(kv);
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-report-metadata",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			metadata = fu_engine_get_report_metadata(engine, &error);
+			if (metadata == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			g_hash_table_iter_init(&iter, metadata);
+			while (g_hash_table_iter_next(&iter, &key, &value)) {
+				aidl_fwupd::FwupdKeyValue kv;
+				kv.key = std::string((const gchar *)key);
+				kv.value = std::string((const gchar *)value);
+				_aidl_return->push_back(kv);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getBiosSettings(std::vector<aidl_fwupd::FwupdBiosSetting> *_aidl_return) override
 	{
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		FuContext *ctx = fu_engine_get_context(engine);
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GPtrArray) items = NULL;
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			FuContext *ctx = fu_engine_get_context(engine);
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GPtrArray) items = NULL;
 
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-bios-settings",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		items = fu_context_get_bios_settings(ctx);
-		for (guint i = 0; i < items->len; i++) {
-			FwupdBiosSetting *setting = FWUPD_BIOS_SETTING(g_ptr_array_index(items, i));
-			_aidl_return->push_back(fu_binder_bios_setting_to_aidl(setting));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			if (!fu_binder_daemon_authorize(m_daemon,
+							"org.freedesktop.fwupd.get-bios-settings",
+							&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			items = fu_context_get_bios_settings(ctx);
+			for (guint i = 0; i < items->len; i++) {
+				FwupdBiosSetting *setting =
+				    FWUPD_BIOS_SETTING(g_ptr_array_index(items, i));
+				_aidl_return->push_back(fu_binder_bios_setting_to_aidl(setting));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	setBiosSettings(const std::vector<aidl_fwupd::FwupdKeyValue> &in_settings) override
 	{
-		g_autoptr(GError) error = NULL;
-		g_autoptr(GHashTable) settings =
-		    g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+		return dispatch_aidl_rpc([this, &in_settings]() {
+			g_autoptr(GError) error = NULL;
+			g_autoptr(GHashTable) settings =
+			    g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
-		for (const auto &kv : in_settings) {
-			if (!kv.key.has_value())
-				continue;
-			g_hash_table_insert(
-			    settings,
-			    g_strdup(kv.key.value().c_str()),
-			    g_strdup(kv.value.has_value() ? kv.value.value().c_str() : ""));
-		}
-		if (!fu_binder_daemon_set_bios_settings_bridge(m_daemon, settings, &error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		return ::ndk::ScopedAStatus::ok();
+			for (const auto &kv : in_settings) {
+				if (!kv.key.has_value())
+					continue;
+				g_hash_table_insert(
+				    settings,
+				    g_strdup(kv.key.value().c_str()),
+				    g_strdup(kv.value.has_value() ? kv.value.value().c_str() : ""));
+			}
+			if (!fu_binder_daemon_set_bios_settings_bridge(m_daemon,
+								       settings,
+								       &error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getHostSecurityAttrs(std::vector<aidl_fwupd::FwupdSecurityAttr> *_aidl_return) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-host-security-attrs",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(FuSecurityAttrs) attrs = fu_engine_get_host_security_attrs(engine);
-		g_autoptr(GPtrArray) items = fu_security_attrs_get_all(attrs, NULL);
+		return dispatch_aidl_rpc([this, _aidl_return]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_authorize(
+				m_daemon,
+				"org.freedesktop.fwupd.get-host-security-attrs",
+				&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(FuSecurityAttrs) attrs =
+			    fu_engine_get_host_security_attrs(engine);
+			g_autoptr(GPtrArray) items = fu_security_attrs_get_all(attrs, NULL);
 
-		for (guint i = 0; i < items->len; i++) {
-			FwupdSecurityAttr *attr = FWUPD_SECURITY_ATTR(g_ptr_array_index(items, i));
-			_aidl_return->push_back(fu_binder_security_attr_to_aidl(attr));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			for (guint i = 0; i < items->len; i++) {
+				FwupdSecurityAttr *attr =
+				    FWUPD_SECURITY_ATTR(g_ptr_array_index(items, i));
+				_aidl_return->push_back(fu_binder_security_attr_to_aidl(attr));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	getHostSecurityEvents(int32_t in_limit,
 			      std::vector<aidl_fwupd::FwupdSecurityAttr> *_aidl_return) override
 	{
-		g_autoptr(GError) error = NULL;
-		if (!fu_binder_daemon_authorize(m_daemon,
-						"org.freedesktop.fwupd.get-host-security-events",
-						&error)) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
-		g_autoptr(FuSecurityAttrs) attrs = NULL;
-		g_autoptr(GPtrArray) items = NULL;
+		return dispatch_aidl_rpc([this, in_limit, _aidl_return]() {
+			g_autoptr(GError) error = NULL;
+			if (!fu_binder_daemon_authorize(
+				m_daemon,
+				"org.freedesktop.fwupd.get-host-security-events",
+				&error)) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			FuEngine *engine = fu_daemon_get_engine(FU_DAEMON(m_daemon));
+			g_autoptr(FuSecurityAttrs) attrs = NULL;
+			g_autoptr(GPtrArray) items = NULL;
 
-		attrs = fu_engine_get_host_security_events(engine, (guint)in_limit, &error);
-		if (attrs == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		items = fu_security_attrs_get_all(attrs, NULL);
-		for (guint i = 0; i < items->len; i++) {
-			FwupdSecurityAttr *attr = FWUPD_SECURITY_ATTR(g_ptr_array_index(items, i));
-			_aidl_return->push_back(fu_binder_security_attr_to_aidl(attr));
-		}
-		return ::ndk::ScopedAStatus::ok();
+			attrs = fu_engine_get_host_security_events(engine, (guint)in_limit, &error);
+			if (attrs == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			items = fu_security_attrs_get_all(attrs, NULL);
+			for (guint i = 0; i < items->len; i++) {
+				FwupdSecurityAttr *attr =
+				    FWUPD_SECURITY_ATTR(g_ptr_array_index(items, i));
+				_aidl_return->push_back(fu_binder_security_attr_to_aidl(attr));
+			}
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 
 	::ndk::ScopedAStatus
 	selfSign(const std::string &in_data, int64_t in_flags, std::string *_aidl_return) override
 	{
-		g_autoptr(GError) error = NULL;
-		g_autofree gchar *sig = NULL;
+		return dispatch_aidl_rpc([this, &in_data, in_flags, _aidl_return]() {
+			g_autoptr(GError) error = NULL;
+			g_autofree gchar *sig = NULL;
 
-		sig = fu_binder_daemon_self_sign_bridge(m_daemon,
-							in_data.c_str(),
-							(guint64)in_flags,
-							&error);
-		if (sig == NULL) {
-			return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
-			    error->code,
-			    error->message);
-		}
-		*_aidl_return = sig;
-		return ::ndk::ScopedAStatus::ok();
+			sig = fu_binder_daemon_self_sign_bridge(m_daemon,
+								in_data.c_str(),
+								(guint64)in_flags,
+								&error);
+			if (sig == NULL) {
+				return ::ndk::ScopedAStatus::fromServiceSpecificErrorWithMessage(
+				    error->code,
+				    error->message);
+			}
+			*_aidl_return = sig;
+			return ::ndk::ScopedAStatus::ok();
+		});
 	}
 };
 
@@ -1002,6 +1374,15 @@ fu_binder_daemon_setup_aidl_service(FuBinderDaemon *daemon, GError **error)
 
 	/* success */
 	return TRUE;
+}
+
+void
+fu_binder_bridge_set_ready(FuBinderDaemon *self)
+{
+	g_return_if_fail(FU_IS_BINDER_DAEMON(self));
+	auto bridge = fu_binder_bridge_get(self);
+	if (bridge != nullptr)
+		bridge->set_ready();
 }
 
 void

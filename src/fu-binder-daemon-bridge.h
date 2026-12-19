@@ -21,6 +21,8 @@ fu_binder_bridge_emit_device_request(FuBinderDaemon *self, FwupdRequest *request
 void
 fu_binder_bridge_emit_changed(FuBinderDaemon *self);
 void
+fu_binder_bridge_set_ready(FuBinderDaemon *self);
+void
 fu_binder_bridge_shutdown(FuBinderDaemon *self);
 
 G_END_DECLS

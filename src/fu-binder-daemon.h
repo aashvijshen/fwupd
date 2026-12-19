@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <sys/types.h>
+
 #include "fu-daemon.h"
 
 G_BEGIN_DECLS
@@ -22,6 +24,13 @@ fu_binder_daemon_create_request(FuBinderDaemon *self);
 
 void
 fu_binder_daemon_set_feature_flags(FuBinderDaemon *self, FwupdFeatureFlags feature_flags);
+
+gboolean
+fu_binder_daemon_get_calling_identity(FuBinderDaemon *self, uid_t *uid, pid_t *pid);
+void
+fu_binder_daemon_set_calling_identity(FuBinderDaemon *self, uid_t uid, pid_t pid);
+void
+fu_binder_daemon_clear_calling_identity(FuBinderDaemon *self);
 
 void
 fu_binder_daemon_reset_idle(FuBinderDaemon *self);
